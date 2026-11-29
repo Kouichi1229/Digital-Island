@@ -7,8 +7,21 @@ import {
 import { recordEnvironment } from "../EnvironmentRecorder";
 import { recordCollision } from "../EnvironmentRecorder";
 import { recordUpdateDiagnostic } from "../DiagnosticsRecorder";
+import { ResourceManager } from "../ResourceManager";
 
 export type LumiDirection = "up" | "down" | "left" | "right";
+
+export type LumiNeedsSnapshot = {
+  hunger: number;
+  thirst: number;
+  warning: string;
+};
+
+export type LumiDeath = {
+  reason: "hunger" | "thirst";
+  survivalMinutes: number;
+  message: string;
+};
 
 export type LumiSnapshot = {
   x: number;
@@ -17,6 +30,8 @@ export type LumiSnapshot = {
   isMoving: boolean;
   gameTime: string;
   environment: EnvironmentSnapshot;
+  needs: LumiNeedsSnapshot;
+  resources: import("../ResourceManager").IslandResource[];
 };
 
 export type LumiActionExecution = {
@@ -171,6 +186,21 @@ export class IslandScene extends Phaser.Scene {
   private lastActionUpdateTime: number | null = null;
 
   private visibilityHandler?: () => void;
+  private resourceManager!: ResourceManager;
+
+  // 生存狀態
+  private hunger = 100;
+  private thirst = 100;
+
+  private isDead = false;
+  private survivalStartedAt = 0;
+  private lastNeedsUpdateAt = 0;
+
+  private hungerElapsedMs = 0;
+  private thirstElapsedMs = 0;
+
+  private readonly HUNGER_INTERVAL = 90_000;
+  private readonly THIRST_INTERVAL = 45_000;
 
   constructor() {
     super("IslandScene");
@@ -206,6 +236,9 @@ export class IslandScene extends Phaser.Scene {
       "assets/food/meat-farm/stage_4_harvested.png",
     );
 
+    // Resource sprites
+    this.load.image("resource_fruit", "assets/ecosystem/food/09_berry_red.png");
+
     for (const direction of DIRECTIONS) {
       for (let i = 0; i < 4; i++) {
         const key = `lumi-${direction}-${i}`;
@@ -219,6 +252,10 @@ export class IslandScene extends Phaser.Scene {
   }
 
   create() {
+    // 使用現實時間作為 Lumi 的生存時間基準。
+    this.survivalStartedAt = Date.now();
+    this.lastNeedsUpdateAt = this.survivalStartedAt;
+
     const map = this.make.tilemap({ key: "island-map" });
 
     const tilesets = TILESETS.map(({ name, key }) => {
@@ -323,6 +360,11 @@ export class IslandScene extends Phaser.Scene {
 
     this.physics.add.collider(this.lumi, meatFarm);
 
+    // 初始化島嶼資源生成系統。
+    this.resourceManager = new ResourceManager(this, this.mapLayers);
+
+    void this.resourceManager.start();
+
     // 初始保持靜止，不播放走路動畫。
     this.lumi.setTexture("lumi-down-0");
 
@@ -351,6 +393,8 @@ export class IslandScene extends Phaser.Scene {
     document.addEventListener("visibilitychange", this.visibilityHandler);
 
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+      this.resourceManager?.destroy();
+
       if (this.visibilityHandler) {
         document.removeEventListener(
           "visibilitychange",
@@ -364,6 +408,7 @@ export class IslandScene extends Phaser.Scene {
     });
 
     this.updateLighting();
+
     // 通知 GameCanvas：Lumi 與遊戲環境已完成初始化。
     this.events.emit("lumi-ready");
   }
@@ -372,6 +417,10 @@ export class IslandScene extends Phaser.Scene {
    * 由 GameCanvas 呼叫，讓 Phaser 執行 Backend 核准的行動。
    */
   startLumiAction(action: LumiActionExecution): void {
+    if (this.isDead) {
+      return;
+    }
+
     if (this.activeAction !== null) {
       throw new Error("Lumi is already executing an action");
     }
@@ -411,7 +460,7 @@ export class IslandScene extends Phaser.Scene {
    * 根據目前行動設定 Lumi 的速度與動畫。
    */
   private applyActiveActionMovement(): void {
-    if (!this.activeAction || !this.lumi) {
+    if (!this.activeAction || !this.lumi || this.isDead) {
       return;
     }
 
@@ -474,6 +523,9 @@ export class IslandScene extends Phaser.Scene {
     this.events.emit("lumi-action-completed", actionId);
   }
 
+  /**
+   * 取得 Lumi 目前狀態快照。
+   */
   getLumiSnapshot(): LumiSnapshot | null {
     if (!this.lumi || !this.lumi.body) {
       return null;
@@ -512,6 +564,8 @@ export class IslandScene extends Phaser.Scene {
       isMoving: body.velocity.lengthSq() > 0,
       gameTime: gameTime.formattedTime,
       environment,
+      needs: this.getNeedsSnapshot(),
+      resources: this.resourceManager?.getResources() ?? [],
     };
   }
 
@@ -520,6 +574,41 @@ export class IslandScene extends Phaser.Scene {
 
     gameClock.advanceTo();
     this.updateLighting();
+
+    // 使用現實時間計算生存狀態。
+    this.updateNeeds();
+
+    // 死亡後不再採集、移動或執行其他行動。
+    if (this.isDead) {
+      return;
+    }
+
+    // Lumi 靠近資源時，自動採集。
+    if (this.resourceManager && this.lumi?.body) {
+      const body = this.lumi.body as Phaser.Physics.Arcade.Body;
+
+      const collectedResource = this.resourceManager.collectNearestResource(
+        body.center.x,
+        body.center.y,
+        28,
+      );
+
+      if (collectedResource) {
+        console.log(
+          `[Lumi] Collected ${collectedResource.type}:`,
+          collectedResource.id,
+        );
+
+        // 只有紅莓等食物能恢復生存狀態。
+        if (collectedResource.type === "fruit") {
+          this.restoreNeeds(30, 25);
+
+          console.log("[Lumi] Ate a berry.");
+        }
+
+        this.events.emit("lumi-resource-collected", collectedResource);
+      }
+    }
 
     // 只計算瀏覽器前景期間實際經過的時間。
     if (this.activeAction && document.visibilityState === "visible") {
@@ -549,6 +638,139 @@ export class IslandScene extends Phaser.Scene {
         this.events.emit("lumi-snapshot", snapshot);
       }
     }
+  }
+
+  /**
+   * 取得目前飢餓與口渴狀態。
+   */
+  private getNeedsSnapshot(): LumiNeedsSnapshot {
+    const warnings: string[] = [];
+
+    if (this.hunger < 60) {
+      warnings.push("狀態警告：你開始感到飢餓，請優先尋找紅莓等食物。");
+    }
+
+    if (this.thirst < 60) {
+      warnings.push(
+        "狀態警告：你開始感到口渴，請優先尋找可以恢復口渴值的食物。",
+      );
+    }
+
+    return {
+      hunger: this.hunger,
+      thirst: this.thirst,
+      warning: warnings.join(" "),
+    };
+  }
+
+  /**
+   * 食用食物後恢復狀態。
+   */
+  private restoreNeeds(hunger: number, thirst: number): void {
+    if (this.isDead) {
+      return;
+    }
+
+    this.hunger = Math.min(100, this.hunger + hunger);
+    this.thirst = Math.min(100, this.thirst + thirst);
+
+    console.log("[Lumi Needs] Restored:", {
+      hunger: this.hunger,
+      thirst: this.thirst,
+    });
+
+    this.events.emit("lumi-needs-updated", this.getNeedsSnapshot());
+  }
+
+  /**
+   * 按照現實時間扣除飢餓值與口渴值。
+   */
+  private updateNeeds(): void {
+    if (this.isDead || this.lastNeedsUpdateAt === 0) {
+      return;
+    }
+
+    const now = Date.now();
+    const elapsed = Math.max(0, now - this.lastNeedsUpdateAt);
+
+    this.lastNeedsUpdateAt = now;
+
+    this.hungerElapsedMs += elapsed;
+    this.thirstElapsedMs += elapsed;
+
+    const hungerTicks = Math.floor(this.hungerElapsedMs / this.HUNGER_INTERVAL);
+
+    const thirstTicks = Math.floor(this.thirstElapsedMs / this.THIRST_INTERVAL);
+
+    if (hungerTicks === 0 && thirstTicks === 0) {
+      return;
+    }
+
+    this.hungerElapsedMs %= this.HUNGER_INTERVAL;
+    this.thirstElapsedMs %= this.THIRST_INTERVAL;
+
+    const previousHunger = this.hunger;
+    const previousThirst = this.thirst;
+
+    this.hunger = Math.max(0, this.hunger - hungerTicks);
+    this.thirst = Math.max(0, this.thirst - thirstTicks);
+
+    if (previousHunger !== this.hunger || previousThirst !== this.thirst) {
+      console.log("[Lumi Needs]", {
+        hunger: this.hunger,
+        thirst: this.thirst,
+      });
+
+      this.events.emit("lumi-needs-updated", this.getNeedsSnapshot());
+    }
+
+    if (this.hunger <= 0) {
+      this.handleDeath("hunger");
+    } else if (this.thirst <= 0) {
+      this.handleDeath("thirst");
+    }
+  }
+
+  /**
+   * Lumi 死亡。
+   */
+  private handleDeath(reason: "hunger" | "thirst"): void {
+    if (this.isDead) {
+      return;
+    }
+
+    this.isDead = true;
+
+    this.lumi.setVelocity(0, 0);
+    this.lumi.anims.stop();
+    this.lumi.setTexture(`lumi-${this.lumiDirection}-0`);
+
+    this.activeAction = null;
+    this.actionElapsedMs = 0;
+    this.lastActionUpdateTime = null;
+
+    const survivalMinutes = Math.floor(
+      (Date.now() - this.survivalStartedAt) / 60_000,
+    );
+
+    const cause = reason === "hunger" ? "飢餓" : "口渴";
+
+    const death: LumiDeath = {
+      reason,
+      survivalMinutes,
+      message: `Lumi 因${cause}倒下了（存活時間：${survivalMinutes} 分鐘）`,
+    };
+
+    console.error("[Lumi] Died:", death);
+
+    this.events.emit("lumi-death", death);
+  }
+
+  /**
+   * 提供死亡狀態給 GameCanvas。
+   */
+  isLumiDead(): boolean {
+    return this.isDead;
   }
 
   private updateLighting() {

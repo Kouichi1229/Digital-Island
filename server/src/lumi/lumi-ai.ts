@@ -163,7 +163,10 @@ durationSeconds 必須是 180 到 300 之間的整數。
 async function askLumiWithOllama(
   systemInstruction: string,
   userPrompt: string,
+  structuredOutput = false,
 ): Promise<string> {
+  const startedAt = Date.now();
+
   const response = await fetch(OLLAMA_API_URL, {
     method: "POST",
     headers: {
@@ -183,6 +186,7 @@ async function askLumiWithOllama(
       ],
       stream: false,
       think: false,
+      ...(structuredOutput ? { format: "json" } : {}),
     }),
   });
 
@@ -205,6 +209,12 @@ async function askLumiWithOllama(
   ) {
     throw new Error("Invalid Ollama API response format");
   }
+
+  console.log(
+    `[Lumi Ollama] Response generated in ${Date.now() - startedAt}ms`,
+  );
+
+  console.log("[Lumi Ollama] Output:", data.message.content);
 
   return data.message.content;
 }
@@ -293,7 +303,7 @@ async function generateLumiResponse(
     return askLumiWithGemini(systemInstruction, userPrompt, structuredOutput);
   }
 
-  return askLumiWithOllama(systemInstruction, userPrompt);
+  return askLumiWithOllama(systemInstruction, userPrompt, structuredOutput);
 }
 
 export async function askLumiAI(observation: string): Promise<LumiAIResponse> {
@@ -323,6 +333,14 @@ export async function decideLumiAction(
 ${observation}
 
 請根據目前的情況，自行決定下一個行動及持續時間。
+
+重要：
+1. 觀察資料只用來幫助你決定行動，不是輸出內容。
+2. 不得輸出座標、tileIndex、layer 或其他環境欄位。
+3. 只能輸出以下兩個 JSON 欄位：action、durationSeconds。
+4. action 必須是 move_up、move_down、move_left、move_right、stop 其中之一。
+5. durationSeconds 必須是 180 到 300 的整數。
+6. 不要輸出任何其他欄位。
 `,
     true,
   );

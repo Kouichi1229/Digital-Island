@@ -1,35 +1,166 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import Phaser from "phaser";
 import { gameConfig } from "../game/config";
 import type {
   IslandScene,
   LumiSnapshot,
   LumiActionExecution,
+  LumiDeath,
 } from "../game/scenes/IslandScene";
+import type { LumiNeeds } from "../game/LumiNeeds";
 
 type GameCanvasProps = {
   onLumiSnapshot?: (snapshot: LumiSnapshot) => void;
+  onLumiThought?: (thought: string) => void;
+  onLumiDeath?: (message: string) => void;
+  onLumiNeeds?: (needs: LumiNeeds) => void;
+  lumiNeeds: LumiNeeds;
 };
 
-function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
+function GameCanvas({
+  onLumiSnapshot,
+  onLumiThought,
+  onLumiDeath,
+  onLumiNeeds,
+  lumiNeeds,
+}: GameCanvasProps) {
+  // 保存最新需求值，但不因需求值更新而重新建立 Phaser。
+  const lumiNeedsRef = useRef(lumiNeeds);
+  lumiNeedsRef.current = lumiNeeds;
+
   useEffect(() => {
     const game = new Phaser.Game(gameConfig);
 
     let disposed = false;
     let autonomyStopped = false;
+    let lumiDead = false;
+
+    let decisionAbortController: AbortController | null = null;
+    let thoughtAbortController: AbortController | null = null;
+    let completionAbortController: AbortController | null = null;
+
     let cycleBusy = false;
     let recoveryMonitor: ReturnType<typeof setInterval> | null = null;
     let islandScene: IslandScene | null = null;
+
+    let thoughtBusy = false;
+
+    function isUnavailable(scene?: IslandScene | null): boolean {
+      return (
+        disposed ||
+        lumiDead ||
+        autonomyStopped ||
+        (scene?.isLumiDead() ?? false)
+      );
+    }
+
+    function stopRecoveryMonitor(): void {
+      if (recoveryMonitor !== null) {
+        clearInterval(recoveryMonitor);
+        recoveryMonitor = null;
+      }
+    }
+
+    function handleLumiDeath(death: LumiDeath): void {
+      if (disposed || lumiDead) {
+        return;
+      }
+
+      console.log("[Autonomy] Lumi died:", death);
+
+      lumiDead = true;
+      autonomyStopped = true;
+      cycleBusy = false;
+
+      stopRecoveryMonitor();
+
+      decisionAbortController?.abort();
+      decisionAbortController = null;
+
+      thoughtAbortController?.abort();
+      thoughtAbortController = null;
+
+      completionAbortController?.abort();
+      completionAbortController = null;
+
+      onLumiDeath?.(death.message);
+    }
+
+    async function requestLumiThought(snapshot: LumiSnapshot): Promise<void> {
+      if (disposed || lumiDead || thoughtBusy || islandScene?.isLumiDead()) {
+        return;
+      }
+
+      thoughtBusy = true;
+
+      const controller = new AbortController();
+      thoughtAbortController = controller;
+
+      try {
+        const response = await fetch("/api/lumi/think", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            observation: JSON.stringify({
+              ...snapshot,
+              needs: {
+                ...lumiNeedsRef.current,
+                ...snapshot.needs,
+              },
+            }),
+          }),
+        });
+
+        if (!response.ok) {
+          throw new Error(`Lumi thinking failed: ${response.status}`);
+        }
+
+        const result = (await response.json()) as {
+          content?: string;
+        };
+
+        if (isUnavailable(islandScene)) {
+          return;
+        }
+
+        if (typeof result.content !== "string" || !result.content.trim()) {
+          throw new Error("Lumi returned an empty thought");
+        }
+
+        onLumiThought?.(result.content);
+        console.log("[Lumi Thought]", result.content);
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") {
+          return;
+        }
+
+        if (!disposed && !lumiDead) {
+          console.warn("[Lumi Thought] Request failed:", error);
+        }
+      } finally {
+        if (thoughtAbortController === controller) {
+          thoughtAbortController = null;
+        }
+
+        thoughtBusy = false;
+      }
+    }
 
     async function requestNextAction(
       scene: IslandScene,
       snapshot: LumiSnapshot,
     ): Promise<void> {
-      if (disposed || autonomyStopped || cycleBusy) {
+      if (isUnavailable(scene) || cycleBusy) {
         return;
       }
 
       cycleBusy = true;
+
+      const controller = new AbortController();
+      decisionAbortController = controller;
 
       try {
         const response = await fetch("/api/lumi/decide", {
@@ -37,13 +168,21 @@ function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
           headers: {
             "Content-Type": "application/json",
           },
+          signal: controller.signal,
           body: JSON.stringify({
-            observation: JSON.stringify(snapshot),
+            observation: JSON.stringify({
+              ...snapshot,
+              needs: {
+                ...lumiNeedsRef.current,
+                ...snapshot.needs,
+              },
+            }),
           }),
         });
 
         if (!response.ok) {
           const result = await response.json().catch(() => null);
+
           throw new Error(
             result?.error ?? `Lumi decision failed: ${response.status}`,
           );
@@ -51,7 +190,8 @@ function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
 
         const action = (await response.json()) as LumiActionExecution;
 
-        if (disposed) {
+        if (isUnavailable(scene)) {
+          cycleBusy = false;
           return;
         }
 
@@ -60,9 +200,20 @@ function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
         scene.startLumiAction(action);
       } catch (error) {
         cycleBusy = false;
-        autonomyStopped = true;
 
-        console.error("[Autonomy] Lumi autonomy stopped:", error);
+        if (error instanceof Error && error.name === "AbortError") {
+          return;
+        }
+
+        if (!isUnavailable(scene)) {
+          autonomyStopped = true;
+
+          console.error("[Autonomy] Lumi autonomy stopped:", error);
+        }
+      } finally {
+        if (decisionAbortController === controller) {
+          decisionAbortController = null;
+        }
       }
     }
 
@@ -70,9 +221,12 @@ function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
       scene: IslandScene,
       actionId: string,
     ): Promise<void> {
-      if (disposed || autonomyStopped) {
+      if (isUnavailable(scene)) {
         return;
       }
+
+      const controller = new AbortController();
+      completionAbortController = controller;
 
       try {
         const response = await fetch("/api/lumi/complete", {
@@ -80,17 +234,19 @@ function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
           headers: {
             "Content-Type": "application/json",
           },
+          signal: controller.signal,
           body: JSON.stringify({ actionId }),
         });
 
         if (!response.ok) {
           const result = await response.json().catch(() => null);
+
           throw new Error(
             result?.error ?? `Action completion failed: ${response.status}`,
           );
         }
 
-        if (disposed) {
+        if (isUnavailable(scene)) {
           return;
         }
 
@@ -101,19 +257,38 @@ function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
 
         const snapshot = scene.getLumiSnapshot();
 
-        if (snapshot) {
+        if (snapshot && !isUnavailable(scene)) {
+          void requestLumiThought(snapshot);
           await requestNextAction(scene, snapshot);
         }
       } catch (error) {
         cycleBusy = false;
-        autonomyStopped = true;
 
-        console.error("[Autonomy] Action completion failed:", error);
+        if (error instanceof Error && error.name === "AbortError") {
+          return;
+        }
+
+        if (!isUnavailable(scene)) {
+          autonomyStopped = true;
+
+          console.error("[Autonomy] Action completion failed:", error);
+        }
+      } finally {
+        if (completionAbortController === controller) {
+          completionAbortController = null;
+        }
       }
     }
 
     async function checkBackendRecovery(): Promise<void> {
-      if (disposed || !autonomyStopped || cycleBusy || !islandScene) {
+      if (
+        disposed ||
+        lumiDead ||
+        !autonomyStopped ||
+        cycleBusy ||
+        !islandScene ||
+        islandScene.isLumiDead()
+      ) {
         return;
       }
 
@@ -128,13 +303,18 @@ function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
           state: string;
         };
 
-        if (disposed || result.state !== "idle") {
+        if (
+          disposed ||
+          lumiDead ||
+          islandScene.isLumiDead() ||
+          result.state !== "idle"
+        ) {
           return;
         }
 
         const snapshot = islandScene.getLumiSnapshot();
 
-        if (!snapshot) {
+        if (!snapshot || isUnavailable(islandScene)) {
           return;
         }
 
@@ -144,12 +324,14 @@ function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
 
         await requestNextAction(islandScene, snapshot);
       } catch (error) {
-        console.warn("[Autonomy] Recovery status check failed:", error);
+        if (!disposed && !lumiDead) {
+          console.warn("[Autonomy] Recovery status check failed:", error);
+        }
       }
     }
 
     function startRecoveryMonitor(): void {
-      if (recoveryMonitor !== null) {
+      if (recoveryMonitor !== null || lumiDead || disposed) {
         return;
       }
 
@@ -165,20 +347,46 @@ function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
 
       if (!islandScene) {
         autonomyStopped = true;
+
         console.error("[Autonomy] IslandScene could not be found.");
         return;
       }
 
+      // Lumi 位置與狀態更新。
       islandScene.events.on("lumi-snapshot", (snapshot: LumiSnapshot) => {
+        if (isUnavailable(islandScene)) {
+          return;
+        }
+
         onLumiSnapshot?.(snapshot);
       });
 
+      // Lumi 飢餓與口渴需求更新。
+      islandScene.events.on("lumi-needs-updated", (needs: LumiNeeds) => {
+        if (disposed || lumiDead || islandScene?.isLumiDead()) {
+          return;
+        }
+
+        onLumiNeeds?.({
+          hunger: needs.hunger,
+          thirst: needs.thirst,
+        });
+      });
+
       islandScene.events.on("lumi-action-completed", (actionId: string) => {
-        void handleActionCompleted(islandScene!, actionId);
+        if (!islandScene || isUnavailable(islandScene)) {
+          return;
+        }
+
+        void handleActionCompleted(islandScene, actionId);
+      });
+
+      islandScene.events.once("lumi-death", (death: LumiDeath) => {
+        handleLumiDeath(death);
       });
 
       islandScene.events.once("lumi-ready", () => {
-        if (disposed) {
+        if (isUnavailable(islandScene)) {
           return;
         }
 
@@ -190,11 +398,18 @@ function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
 
         if (!snapshot) {
           autonomyStopped = true;
+
           console.error("[Autonomy] Initial snapshot is unavailable.");
           return;
         }
 
         onLumiSnapshot?.(snapshot);
+
+        // 使用目前 React 保存的需求值初始化 UI。
+        // 後續需求變化由 lumi-needs-updated 事件負責更新。
+        onLumiNeeds?.(lumiNeedsRef.current);
+
+        void requestLumiThought(snapshot);
 
         startRecoveryMonitor();
 
@@ -206,14 +421,20 @@ function GameCanvas({ onLumiSnapshot }: GameCanvasProps) {
       disposed = true;
       autonomyStopped = true;
 
-      if (recoveryMonitor !== null) {
-        clearInterval(recoveryMonitor);
-        recoveryMonitor = null;
-      }
+      stopRecoveryMonitor();
+
+      decisionAbortController?.abort();
+      decisionAbortController = null;
+
+      thoughtAbortController?.abort();
+      thoughtAbortController = null;
+
+      completionAbortController?.abort();
+      completionAbortController = null;
 
       game.destroy(true);
     };
-  }, [onLumiSnapshot]);
+  }, [onLumiSnapshot, onLumiThought, onLumiDeath, onLumiNeeds]);
 
   return <div id="game-container" />;
 }
