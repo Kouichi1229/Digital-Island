@@ -1,5 +1,7 @@
 import Phaser from "phaser";
 
+export type WaterSourceType = "freshwater" | "seawater";
+
 export type EnvironmentTileObservation = {
   layer: string;
   tileIndex: number;
@@ -7,6 +9,7 @@ export type EnvironmentTileObservation = {
   y: number;
   distance: number;
   isCollidable: boolean;
+  waterSource: WaterSourceType | null;
 };
 
 export type EnvironmentSnapshot = {
@@ -14,9 +17,44 @@ export type EnvironmentSnapshot = {
   centerY: number;
   radius: number;
   nearbyTiles: EnvironmentTileObservation[];
+  experiences: string[];
 };
 
 type MapLayer = Phaser.Tilemaps.TilemapLayer | Phaser.Tilemaps.TilemapGPULayer;
+
+const FRESHWATER_TILE_GID = 125;
+
+const FRESHWATER_TILE_COORDINATES = new Set([
+  "71,22",
+  "72,22",
+  "70,23",
+  "71,23",
+  "72,23",
+  "73,23",
+  "71,24",
+  "72,24",
+]);
+
+function identifyWaterSource(
+  layerName: string,
+  tileIndex: number,
+  tileX: number,
+  tileY: number,
+): WaterSourceType | null {
+  if (
+    layerName === "Island_Ground" &&
+    tileIndex === FRESHWATER_TILE_GID &&
+    FRESHWATER_TILE_COORDINATES.has(`${tileX},${tileY}`)
+  ) {
+    return "freshwater";
+  }
+
+  if (layerName === "Ocean" || layerName === "Shore") {
+    return "seawater";
+  }
+
+  return null;
+}
 
 export function perceiveEnvironment(
   layers: MapLayer[],
@@ -52,6 +90,13 @@ export function perceiveEnvironment(
         continue;
       }
 
+      const waterSource = identifyWaterSource(
+        layer.layer.name,
+        tile.index,
+        tile.x,
+        tile.y,
+      );
+
       nearbyTiles.push({
         layer: layer.layer.name,
         tileIndex: tile.index,
@@ -59,6 +104,7 @@ export function perceiveEnvironment(
         y,
         distance: Math.round(distance * 100) / 100,
         isCollidable: tile.isInteresting(true, false),
+        waterSource,
       });
     }
   }
@@ -68,5 +114,6 @@ export function perceiveEnvironment(
     centerY,
     radius,
     nearbyTiles,
+    experiences: [],
   };
 }

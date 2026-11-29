@@ -10,6 +10,9 @@ export type LumiAction = {
   durationSeconds: number;
 };
 
+export const MIN_ACTION_DURATION_SECONDS = 2;
+export const MAX_ACTION_DURATION_SECONDS = 5;
+
 const VALID_ACTIONS: LumiActionType[] = [
   "move_up",
   "move_down",
@@ -27,7 +30,7 @@ export function parseLumiAction(content: string): LumiAction {
     throw new Error("Lumi AI returned invalid JSON");
   }
 
-  if (typeof parsed !== "object" || parsed === null) {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error("Lumi AI action must be an object");
   }
 
@@ -40,19 +43,19 @@ export function parseLumiAction(content: string): LumiAction {
     throw new Error("Lumi AI returned an invalid action");
   }
 
-  if (
-    typeof candidate.durationSeconds !== "number" ||
-    !Number.isInteger(candidate.durationSeconds) ||
-    candidate.durationSeconds < 180 ||
-    candidate.durationSeconds > 300
-  ) {
-    throw new Error(
-      "Lumi AI action duration must be an integer between 180 and 300 seconds",
-    );
+  const rawDuration = candidate.durationSeconds;
+
+  if (typeof rawDuration !== "number" || !Number.isFinite(rawDuration)) {
+    throw new Error("Lumi AI action duration must be a valid number");
   }
+
+  const durationSeconds = Math.min(
+    MAX_ACTION_DURATION_SECONDS,
+    Math.max(MIN_ACTION_DURATION_SECONDS, Math.round(rawDuration)),
+  );
 
   return {
     action: candidate.action as LumiActionType,
-    durationSeconds: candidate.durationSeconds,
+    durationSeconds,
   };
 }

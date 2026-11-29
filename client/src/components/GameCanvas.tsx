@@ -28,6 +28,9 @@ function GameCanvas({
   const lumiNeedsRef = useRef(lumiNeeds);
   lumiNeedsRef.current = lumiNeeds;
 
+  // 防止同一次 IslandScene 初始化重複觸發首次決策。
+  const startedRef = useRef(false);
+
   useEffect(() => {
     const game = new Phaser.Game(gameConfig);
 
@@ -41,6 +44,7 @@ function GameCanvas({
 
     let cycleBusy = false;
     let recoveryMonitor: ReturnType<typeof setInterval> | null = null;
+    let nextActionTimeout: ReturnType<typeof setTimeout> | null = null;
     let islandScene: IslandScene | null = null;
 
     let thoughtBusy = false;
@@ -61,6 +65,13 @@ function GameCanvas({
       }
     }
 
+    function clearNextActionTimeout(): void {
+      if (nextActionTimeout !== null) {
+        clearTimeout(nextActionTimeout);
+        nextActionTimeout = null;
+      }
+    }
+
     function handleLumiDeath(death: LumiDeath): void {
       if (disposed || lumiDead) {
         return;
@@ -73,6 +84,7 @@ function GameCanvas({
       cycleBusy = false;
 
       stopRecoveryMonitor();
+      clearNextActionTimeout();
 
       decisionAbortController?.abort();
       decisionAbortController = null;
@@ -180,6 +192,19 @@ function GameCanvas({
           }),
         });
 
+        // 503 表示後端暫時無法處理請求。
+        // 標記自主循環停止，交由每 5 秒執行的恢復監控重新檢查。
+        if (response.status === 503) {
+          cycleBusy = false;
+          autonomyStopped = true;
+
+          console.warn(
+            "[Autonomy] Decision request returned 503. Waiting for backend recovery.",
+          );
+
+          return;
+        }
+
         if (!response.ok) {
           const result = await response.json().catch(() => null);
 
@@ -259,7 +284,28 @@ function GameCanvas({
 
         if (snapshot && !isUnavailable(scene)) {
           void requestLumiThought(snapshot);
-          await requestNextAction(scene, snapshot);
+
+          // 清除可能存在的舊計時器，避免重複排程。
+          clearNextActionTimeout();
+
+          console.log(
+            "[Autonomy] Waiting 15 seconds before the next decision.",
+          );
+
+          // 動作完成後冷卻 15 秒，再請求下一個行動。
+          nextActionTimeout = setTimeout(() => {
+            nextActionTimeout = null;
+
+            if (disposed || lumiDead || autonomyStopped || scene.isLumiDead()) {
+              return;
+            }
+
+            const latestSnapshot = scene.getLumiSnapshot();
+
+            if (latestSnapshot) {
+              void requestNextAction(scene, latestSnapshot);
+            }
+          }, 15_000);
         }
       } catch (error) {
         cycleBusy = false;
@@ -314,7 +360,9 @@ function GameCanvas({
 
         const snapshot = islandScene.getLumiSnapshot();
 
-        if (!snapshot || isUnavailable(islandScene)) {
+        // 這裡不能使用 isUnavailable()：
+        // autonomyStopped 正是目前等待恢復的狀態。
+        if (!snapshot || disposed || lumiDead || islandScene.isLumiDead()) {
           return;
         }
 
@@ -390,6 +438,16 @@ function GameCanvas({
           return;
         }
 
+        // 同一次初始化只允許觸發一次首次決策。
+        if (startedRef.current) {
+          console.log(
+            "[Autonomy] Initial decision already started. Ignoring duplicate event.",
+          );
+          return;
+        }
+
+        startedRef.current = true;
+
         console.log("[Autonomy] Lumi initialization completed");
 
         const snapshot = islandScene!.getLumiSnapshot();
@@ -421,7 +479,11 @@ function GameCanvas({
       disposed = true;
       autonomyStopped = true;
 
+      // StrictMode 清理舊 effect 後，允許新 effect 重新初始化。
+      startedRef.current = false;
+
       stopRecoveryMonitor();
+      clearNextActionTimeout();
 
       decisionAbortController?.abort();
       decisionAbortController = null;

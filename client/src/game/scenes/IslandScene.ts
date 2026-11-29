@@ -40,7 +40,29 @@ export type LumiActionExecution = {
   durationSeconds: number;
 };
 
+const MIN_ACTION_DURATION_SECONDS = 1;
+const MAX_ACTION_DURATION_SECONDS = 5;
+
 const DIRECTIONS = ["down", "up", "left", "right"] as const;
+
+const TILE_SIZE = 16;
+
+// 淡水池：Terrain_Grass 本地 Tile ID 0。
+// 對應地圖中的 Island_Ground 圖層座標。
+const FRESHWATER_TILE_COORDINATES = [
+  { x: 71, y: 22 },
+  { x: 72, y: 22 },
+  { x: 70, y: 23 },
+  { x: 71, y: 23 },
+  { x: 72, y: 23 },
+  { x: 73, y: 23 },
+  { x: 71, y: 24 },
+  { x: 72, y: 24 },
+] as const;
+
+const FRESHWATER_INTERACTION_DISTANCE = 24;
+const INTERACTION_COOLDOWN_MS = 15_000;
+const MAX_RECENT_EXPERIENCES = 5;
 
 const TILESETS = [
   {
@@ -202,6 +224,13 @@ export class IslandScene extends Phaser.Scene {
   private readonly HUNGER_INTERVAL = 90_000;
   private readonly THIRST_INTERVAL = 45_000;
 
+  // 淡水池與肉田各自獨立計算冷卻時間。
+  private lastFreshwaterInteractionAt = 0;
+  private lastMeatFarmInteractionAt = 0;
+
+  // 最近的互動經歷，會隨環境快照傳送。
+  private recentExperiences: string[] = [];
+
   constructor() {
     super("IslandScene");
   }
@@ -358,7 +387,10 @@ export class IslandScene extends Phaser.Scene {
       },
     );
 
-    this.physics.add.collider(this.lumi, meatFarm);
+    // 碰到肉田時採集並食用。
+    this.physics.add.collider(this.lumi, meatFarm, () => {
+      this.handleMeatFarmInteraction();
+    });
 
     // 初始化島嶼資源生成系統。
     this.resourceManager = new ResourceManager(this, this.mapLayers);
@@ -414,6 +446,129 @@ export class IslandScene extends Phaser.Scene {
   }
 
   /**
+   * 記錄 Lumi 最近發生的互動經歷。
+   */
+  private addExperience(experience: string): void {
+    this.recentExperiences.push(experience);
+
+    if (this.recentExperiences.length > MAX_RECENT_EXPERIENCES) {
+      this.recentExperiences.shift();
+    }
+
+    console.log("[Lumi Experience]", experience);
+
+    this.events.emit("lumi-experience", experience);
+  }
+
+  /**
+   * 判斷 Lumi 是否接近淡水池。
+   *
+   * 淡水池位於 Island_Ground 圖層，
+   * 只檢查指定的 8 個地圖座標，不把 Ocean 或 Shore 當成淡水。
+   */
+  private isNearFreshwater(): boolean {
+    if (!this.lumi?.body) {
+      return false;
+    }
+
+    const body = this.lumi.body as Phaser.Physics.Arcade.Body;
+
+    const freshwaterLayer = this.mapLayers.find(
+      (layer) => layer.layer.name === "Island_Ground",
+    );
+
+    if (!freshwaterLayer) {
+      return false;
+    }
+
+    const centerX = body.center.x;
+    const centerY = body.center.y;
+
+    for (const coordinate of FRESHWATER_TILE_COORDINATES) {
+      const tile = freshwaterLayer.getTileAt(coordinate.x, coordinate.y);
+
+      if (!tile || tile.index === -1) {
+        continue;
+      }
+
+      const tileCenterX = (coordinate.x + 0.5) * TILE_SIZE;
+      const tileCenterY = (coordinate.y + 0.5) * TILE_SIZE;
+
+      const distance = Phaser.Math.Distance.Between(
+        centerX,
+        centerY,
+        tileCenterX,
+        tileCenterY,
+      );
+
+      if (distance <= FRESHWATER_INTERACTION_DISTANCE) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * Lumi 接近淡水池時自動喝水。
+   * 每次恢復 40 點口渴值，冷卻 15 秒。
+   */
+  private handleFreshwaterInteraction(): void {
+    if (this.isDead) {
+      return;
+    }
+
+    const now = Date.now();
+
+    if (now - this.lastFreshwaterInteractionAt < INTERACTION_COOLDOWN_MS) {
+      return;
+    }
+
+    this.lastFreshwaterInteractionAt = now;
+
+    this.restoreNeeds(0, 40);
+
+    const experience = "喝到了清涼的淡水";
+
+    this.addExperience(experience);
+
+    this.events.emit("lumi-freshwater-drunk", {
+      thirst: this.thirst,
+      experience,
+    });
+  }
+
+  /**
+   * Lumi 碰到肉田時採集並吃掉肉。
+   * 飢餓值 +45、口渴值 +5，冷卻 15 秒。
+   */
+  private handleMeatFarmInteraction(): void {
+    if (this.isDead) {
+      return;
+    }
+
+    const now = Date.now();
+
+    if (now - this.lastMeatFarmInteractionAt < INTERACTION_COOLDOWN_MS) {
+      return;
+    }
+
+    this.lastMeatFarmInteractionAt = now;
+
+    this.restoreNeeds(45, 5);
+
+    const experience = "我剛在肉田吃到一塊肉";
+
+    this.addExperience(experience);
+
+    this.events.emit("lumi-meat-farm-eaten", {
+      hunger: this.hunger,
+      thirst: this.thirst,
+      experience,
+    });
+  }
+
+  /**
    * 由 GameCanvas 呼叫，讓 Phaser 執行 Backend 核准的行動。
    */
   startLumiAction(action: LumiActionExecution): void {
@@ -429,8 +584,8 @@ export class IslandScene extends Phaser.Scene {
       typeof action.actionId !== "string" ||
       action.actionId.length === 0 ||
       !Number.isFinite(action.durationSeconds) ||
-      action.durationSeconds < 180 ||
-      action.durationSeconds > 300
+      action.durationSeconds < MIN_ACTION_DURATION_SECONDS ||
+      action.durationSeconds > MAX_ACTION_DURATION_SECONDS
     ) {
       throw new Error("Invalid Lumi action execution data");
     }
@@ -534,11 +689,10 @@ export class IslandScene extends Phaser.Scene {
     const body = this.lumi.body as Phaser.Physics.Arcade.Body;
     const gameTime = gameClock.getSnapshot();
 
-    const environment = perceiveEnvironment(
-      this.mapLayers,
-      this.lumi.x,
-      this.lumi.y,
-    );
+    const environment = {
+      ...perceiveEnvironment(this.mapLayers, this.lumi.x, this.lumi.y),
+      experiences: [...this.recentExperiences],
+    };
 
     const now = this.time.now;
 
@@ -583,7 +737,12 @@ export class IslandScene extends Phaser.Scene {
       return;
     }
 
-    // Lumi 靠近資源時，自動採集。
+    // Lumi 接近淡水池時自動喝水。
+    if (this.isNearFreshwater()) {
+      this.handleFreshwaterInteraction();
+    }
+
+    // Lumi 靠近動態資源時，自動採集。
     if (this.resourceManager && this.lumi?.body) {
       const body = this.lumi.body as Phaser.Physics.Arcade.Body;
 
@@ -602,6 +761,8 @@ export class IslandScene extends Phaser.Scene {
         // 只有紅莓等食物能恢復生存狀態。
         if (collectedResource.type === "fruit") {
           this.restoreNeeds(30, 25);
+
+          this.addExperience("我採集並吃掉了一顆紅莓");
 
           console.log("[Lumi] Ate a berry.");
         }
@@ -647,13 +808,11 @@ export class IslandScene extends Phaser.Scene {
     const warnings: string[] = [];
 
     if (this.hunger < 60) {
-      warnings.push("狀態警告：你開始感到飢餓，請優先尋找紅莓等食物。");
+      warnings.push("狀態警告：你開始感到飢餓，請優先尋找食物。");
     }
 
     if (this.thirst < 60) {
-      warnings.push(
-        "狀態警告：你開始感到口渴，請優先尋找可以恢復口渴值的食物。",
-      );
+      warnings.push("狀態警告：你開始感到口渴，請優先尋找淡水池。");
     }
 
     return {
@@ -664,7 +823,7 @@ export class IslandScene extends Phaser.Scene {
   }
 
   /**
-   * 食用食物後恢復狀態。
+   * 食用食物或飲水後恢復狀態。
    */
   private restoreNeeds(hunger: number, thirst: number): void {
     if (this.isDead) {

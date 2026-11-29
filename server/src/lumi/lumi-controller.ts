@@ -8,8 +8,15 @@ export type LumiActionExecution = LumiAction & {
   actionId: string;
 };
 
+const STATE_TIMEOUT_MS = 30_000;
+
 let currentState: LumiControllerState = "idle";
 let activeActionId: string | null = null;
+let activeDecisionToken = 0;
+
+let decisionTimeout: ReturnType<typeof setTimeout> | null = null;
+let actionTimeout: ReturnType<typeof setTimeout> | null = null;
+
 let isRecovering = false;
 
 const RECOVERY_DELAYS_MS = [30_000, 60_000, 120_000, 240_000, 300_000];
@@ -20,7 +27,7 @@ let recoveryTimer: ReturnType<typeof setTimeout> | null = null;
 const ALLOWED_TRANSITIONS: Record<LumiControllerState, LumiControllerState[]> =
   {
     idle: ["deciding"],
-    deciding: ["acting", "error"],
+    deciding: ["acting", "idle", "error"],
     acting: ["idle", "error"],
     error: ["idle"],
   };
@@ -39,6 +46,34 @@ function setLumiControllerState(nextState: LumiControllerState): void {
   }
 
   currentState = nextState;
+}
+
+function clearDecisionTimeout(): void {
+  if (decisionTimeout !== null) {
+    clearTimeout(decisionTimeout);
+    decisionTimeout = null;
+  }
+}
+
+function clearActionTimeout(): void {
+  if (actionTimeout !== null) {
+    clearTimeout(actionTimeout);
+    actionTimeout = null;
+  }
+}
+
+function resetToIdle(reason: string): void {
+  clearDecisionTimeout();
+  clearActionTimeout();
+
+  activeDecisionToken += 1;
+  activeActionId = null;
+
+  if (currentState === "deciding" || currentState === "acting") {
+    setLumiControllerState("idle");
+  }
+
+  console.warn(`[Lumi Controller] ${reason} Controller reset to idle.`);
 }
 
 function scheduleAutomaticRecovery(): void {
@@ -112,31 +147,68 @@ export function requestLumiAction(
     );
   }
 
+  clearDecisionTimeout();
+  clearActionTimeout();
+
+  const decisionToken = ++activeDecisionToken;
+
   setLumiControllerState("deciding");
 
-  return decideAndCreateAction(observation);
+  return decideAndCreateAction(observation, decisionToken);
 }
 
 async function decideAndCreateAction(
   observation: string,
+  decisionToken: number,
 ): Promise<LumiActionExecution> {
   try {
-    const action = await decideLumiAction(observation);
+    const decisionPromise = decideLumiAction(observation);
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      decisionTimeout = setTimeout(() => {
+        if (
+          decisionToken === activeDecisionToken &&
+          currentState === "deciding"
+        ) {
+          resetToIdle("Decision timed out after 30 seconds.");
+        }
+
+        reject(new Error("Lumi action decision timed out after 30 seconds"));
+      }, STATE_TIMEOUT_MS);
+    });
+
+    const action = await Promise.race([decisionPromise, timeoutPromise]);
+
+    if (decisionToken !== activeDecisionToken || currentState !== "deciding") {
+      throw new Error("Lumi decision expired and was discarded");
+    }
+
+    clearDecisionTimeout();
 
     const actionId = randomUUID();
 
     activeActionId = actionId;
     setLumiControllerState("acting");
 
+    actionTimeout = setTimeout(() => {
+      if (currentState === "acting" && activeActionId === actionId) {
+        resetToIdle("Action completion was not received within 30 seconds.");
+      }
+    }, STATE_TIMEOUT_MS);
+
     return {
       ...action,
       actionId,
     };
   } catch (error) {
-    activeActionId = null;
-    setLumiControllerState("error");
+    clearDecisionTimeout();
 
-    scheduleAutomaticRecovery();
+    if (decisionToken === activeDecisionToken && currentState === "deciding") {
+      activeActionId = null;
+      setLumiControllerState("error");
+
+      scheduleAutomaticRecovery();
+    }
 
     throw error;
   }
@@ -155,8 +227,13 @@ export function completeLumiAction(actionId: string): void {
     );
   }
 
-  setLumiControllerState("idle");
+  clearActionTimeout();
+
   activeActionId = null;
+
+  setLumiControllerState("idle");
+
+  console.log("[Lumi Controller] Action completed. Controller is idle.");
 }
 
 export async function recoverLumiController(): Promise<void> {
