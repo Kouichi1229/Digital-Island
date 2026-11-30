@@ -17,7 +17,8 @@ const MAP_WIDTH = 80;
 const MAP_HEIGHT = 60;
 
 const TARGET_RESOURCE_COUNT = 8;
-const REPLENISH_INTERVAL = 30_000;
+const MIN_DAILY_REPLENISH_COUNT = 2;
+const MAX_DAILY_REPLENISH_COUNT = 3;
 const MIN_RESOURCE_DISTANCE = 24;
 
 export class ResourceManager {
@@ -31,8 +32,6 @@ export class ResourceManager {
     Phaser.GameObjects.Image | Phaser.GameObjects.Text
   > = new Map();
 
-  private spawnTimer: Phaser.Time.TimerEvent | null = null;
-
   // 讓多次存檔依序執行，避免較舊的資料覆蓋較新的資料。
   private saveQueue: Promise<void> = Promise.resolve();
 
@@ -43,6 +42,7 @@ export class ResourceManager {
 
   /**
    * 每次啟動都清空舊資源，重新隨機生成 8 個。
+   * 不載入上一局的資源資料。
    */
   async start(): Promise<void> {
     this.clearResources();
@@ -62,15 +62,6 @@ export class ResourceManager {
 
     // 啟動時直接覆寫舊存檔。
     await this.saveResources();
-
-    // 每隔 30 秒檢查並補滿資源。
-    this.spawnTimer = this.scene.time.addEvent({
-      delay: REPLENISH_INTERVAL,
-      loop: true,
-      callback: () => {
-        void this.replenishResources();
-      },
-    });
 
     console.log(
       `[Resources] Started: ${this.resources.size} resources created (${createdCount} new).`,
@@ -268,12 +259,14 @@ export class ResourceManager {
 
     this.resourceObjects.set(resource.id, object);
   }
+
   /**
    * 取得目前場上所有資源。
    */
   getResources(): IslandResource[] {
     return [...this.resources.values()];
   }
+
   /**
    * 採集指定資源。
    * 成功後立即從地圖及記憶體移除，並更新存檔。
@@ -339,16 +332,29 @@ export class ResourceManager {
   }
 
   /**
-   * 定時補充資源，直到場上達到 8 個。
+   * 每日補充資源。
+   *
+   * 場上少於 8 個時，隨機生成 2～3 個新資源。
+   * 如果剩餘空間不足，則只生成到總數 8 個為止。
+   * 生成成功後更新後端 JSON。
    */
-  private async replenishResources(): Promise<void> {
+  async replenishDailyResources(): Promise<void> {
     if (this.resources.size >= TARGET_RESOURCE_COUNT) {
+      console.log("[Resources] Daily replenishment skipped: island is full.");
       return;
     }
 
+    const requestedCount = Phaser.Math.Between(
+      MIN_DAILY_REPLENISH_COUNT,
+      MAX_DAILY_REPLENISH_COUNT,
+    );
+
+    const availableSlots = TARGET_RESOURCE_COUNT - this.resources.size;
+    const targetCount = Math.min(requestedCount, availableSlots);
+
     let createdCount = 0;
 
-    while (this.resources.size < TARGET_RESOURCE_COUNT) {
+    for (let i = 0; i < targetCount; i++) {
       const success = this.spawnResource();
 
       if (!success) {
@@ -362,7 +368,11 @@ export class ResourceManager {
       await this.saveResources();
 
       console.log(
-        `[Resources] Replenished ${createdCount} resources. Current: ${this.resources.size}`,
+        `[Resources] Daily replenishment: +${createdCount}. Current: ${this.resources.size}/${TARGET_RESOURCE_COUNT}`,
+      );
+    } else {
+      console.warn(
+        "[Resources] Daily replenishment failed: no valid position.",
       );
     }
   }
@@ -395,10 +405,10 @@ export class ResourceManager {
   }
 
   /**
-   * 場景結束時停止生成計時器。
+   * 保留場景清理介面。
+   * ResourceManager 目前沒有背景生成計時器需要移除。
    */
   destroy(): void {
-    this.spawnTimer?.remove();
-    this.spawnTimer = null;
+    // No background timers to clean up.
   }
 }

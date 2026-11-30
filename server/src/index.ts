@@ -10,10 +10,18 @@ import {
   recoverLumiController,
   requestLumiAction,
 } from "./lumi/lumi-controller";
+import {
+  initializeLumiGeneration,
+  appendLumiEvent,
+  completeGeneration,
+} from "./lumi/lumi-storage";
 
 const app = express();
 const PORT = 3000;
 const resourcesFile = path.join(__dirname, "../data/resources.json");
+
+// 啟動時建立本次 Generation
+initializeLumiGeneration();
 
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
@@ -102,6 +110,29 @@ app.post("/api/lumi/complete", (req, res) => {
   }
 });
 
+// Lumi 死亡：記錄死亡事件並結束本次 Generation
+app.post("/api/lumi/death", (req, res) => {
+  try {
+    appendLumiEvent("death", req.body ?? {});
+    completeGeneration();
+
+    res.json({
+      success: true,
+      generationCompleted: true,
+    });
+  } catch (error) {
+    console.error("[Lumi Death] Failed to complete generation:", error);
+
+    res.status(500).json({
+      success: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : "Failed to complete Lumi generation",
+    });
+  }
+});
+
 app.post("/api/lumi/recover", async (_req, res) => {
   try {
     await recoverLumiController();
@@ -175,6 +206,37 @@ app.put("/api/resources", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`DigitalIsland server running at http://localhost:${PORT}`);
 });
+
+// 防止重複執行關閉流程
+let isShuttingDown = false;
+
+// 正常關閉伺服器時記錄事件並完成 Generation
+function shutdown(): void {
+  if (isShuttingDown) {
+    return;
+  }
+
+  isShuttingDown = true;
+
+  console.log("[Server] Shutting down...");
+
+  try {
+    appendLumiEvent("server_shutdown", {
+      reason: "Server received shutdown signal",
+    });
+
+    completeGeneration();
+  } catch (error) {
+    console.error("[Server] Failed to complete generation:", error);
+  }
+
+  server.close(() => {
+    process.exit(0);
+  });
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

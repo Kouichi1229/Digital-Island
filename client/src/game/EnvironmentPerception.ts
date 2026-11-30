@@ -2,6 +2,15 @@ import Phaser from "phaser";
 
 export type WaterSourceType = "freshwater" | "seawater";
 
+export type CardinalDirection = "up" | "down" | "left" | "right";
+
+export type BlockedObstacleType = "water" | "cliff" | "obstacle";
+
+export type BlockedDirectionObservation = {
+  direction: CardinalDirection;
+  obstacleType: BlockedObstacleType;
+};
+
 export type EnvironmentTileObservation = {
   layer: string;
   tileIndex: number;
@@ -18,6 +27,8 @@ export type EnvironmentSnapshot = {
   radius: number;
   nearbyTiles: EnvironmentTileObservation[];
   experiences: string[];
+  blockedDirections: BlockedDirectionObservation[];
+  recentRegions: string[];
 };
 
 type MapLayer = Phaser.Tilemaps.TilemapLayer | Phaser.Tilemaps.TilemapGPULayer;
@@ -61,6 +72,8 @@ export function perceiveEnvironment(
   centerX: number,
   centerY: number,
   radius = 96,
+  blockedDirections: BlockedDirectionObservation[] = [],
+  recentRegions: string[] = [],
 ): EnvironmentSnapshot {
   const nearbyTiles: EnvironmentTileObservation[] = [];
 
@@ -115,5 +128,7 @@ export function perceiveEnvironment(
     radius,
     nearbyTiles,
     experiences: [],
+    blockedDirections: [...blockedDirections],
+    recentRegions: [...recentRegions],
   };
 }

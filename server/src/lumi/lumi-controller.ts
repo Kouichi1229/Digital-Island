@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { checkLumiAIReady, decideLumiAction } from "./lumi-ai";
 import type { LumiAction } from "./lumi-action";
+import { appendLumiEvent } from "./lumi-storage";
 
 export type LumiControllerState = "idle" | "deciding" | "acting" | "error";
 
@@ -187,6 +188,14 @@ async function decideAndCreateAction(
 
     const actionId = randomUUID();
 
+    // 記錄 Lumi 的行動決策
+    appendLumiEvent("action_decision", {
+      observation,
+      action: action.action,
+      durationSeconds: action.durationSeconds,
+      actionId,
+    });
+
     activeActionId = actionId;
     setLumiControllerState("acting");
 
@@ -226,6 +235,11 @@ export function completeLumiAction(actionId: string): void {
       `Lumi action ID mismatch: expected ${activeActionId}, received ${actionId}`,
     );
   }
+
+  // 記錄行動完成
+  appendLumiEvent("action_completed", {
+    actionId,
+  });
 
   clearActionTimeout();
 

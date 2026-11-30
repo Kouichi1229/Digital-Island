@@ -1,3 +1,5 @@
+import { appendLumiEvent } from "./lumi-storage";
+
 export type LumiObservationMemory = {
   id: number;
   timestamp: string;
@@ -57,37 +59,53 @@ export function getLumiMemory(): LumiMemory {
 }
 
 export function recordObservation(description: string): void {
-  memory.observations.push({
+  const observation: LumiObservationMemory = {
     id: nextMemoryId(),
     timestamp: new Date().toISOString(),
     description,
-  });
+  };
+
+  memory.observations.push(observation);
+
+  appendLumiEvent("observation", observation);
 }
 
 export function recordExperience(event: string): void {
-  memory.experiences.push({
+  const experience: LumiExperienceMemory = {
     id: nextMemoryId(),
     timestamp: new Date().toISOString(),
     event,
-  });
+  };
+
+  memory.experiences.push(experience);
+
+  appendLumiEvent("experience", experience);
 }
 
 export function recordThought(
   content: string,
   category: LumiThoughtMemory["category"],
 ): void {
-  memory.thoughts.push({
+  const thought: LumiThoughtMemory = {
     id: nextMemoryId(),
     timestamp: new Date().toISOString(),
     content,
     category,
-  });
+  };
+
+  memory.thoughts.push(thought);
+
+  appendLumiEvent("thought", thought);
 }
 
 export function recordJournalEntry(content: string): void {
-  memory.journal.push({
+  const journalEntry: LumiJournalEntry = {
     id: nextMemoryId(),
     timestamp: new Date().toISOString(),
     content,
-  });
+  };
+
+  memory.journal.push(journalEntry);
+
+  appendLumiEvent("journal", journalEntry);
 }

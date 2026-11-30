@@ -8,3 +8,6 @@ dist/
 *.db-wal
 .DS_Store
 .venv/
+
+# Server runtime data
+/server/data/

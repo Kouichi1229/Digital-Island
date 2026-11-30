@@ -3,6 +3,9 @@ import { gameClock } from "../GameClock";
 import {
   perceiveEnvironment,
   type EnvironmentSnapshot,
+  type BlockedDirectionObservation,
+  type BlockedObstacleType,
+  type CardinalDirection,
 } from "../EnvironmentPerception";
 import { recordEnvironment } from "../EnvironmentRecorder";
 import { recordCollision } from "../EnvironmentRecorder";
@@ -46,6 +49,8 @@ const MAX_ACTION_DURATION_SECONDS = 5;
 const DIRECTIONS = ["down", "up", "left", "right"] as const;
 
 const TILE_SIZE = 16;
+
+const DAILY_REPLENISHMENT_MINUTE = 6 * 60;
 
 // 淡水池：Terrain_Grass 本地 Tile ID 0。
 // 對應地圖中的 Island_Ground 圖層座標。
@@ -201,6 +206,20 @@ export class IslandScene extends Phaser.Scene {
 
   private recordedCollisionTiles = new Set<string>();
 
+  // 最近實際碰撞而無法通行的方向。
+  private recentBlockedDirections: Array<
+    BlockedDirectionObservation & {
+      recordedAt: number;
+    }
+  > = [];
+
+  // 最近五次停留的區域。
+  private recentExplorationRegions: string[] = [];
+
+  private currentExplorationRegion: string | null = null;
+  private currentExplorationRegionSince = 0;
+  private currentExplorationRegionRecorded = false;
+
   private activeAction: LumiActionExecution | null = null;
 
   private actionElapsedMs = 0;
@@ -209,6 +228,11 @@ export class IslandScene extends Phaser.Scene {
 
   private visibilityHandler?: () => void;
   private resourceManager!: ResourceManager;
+
+  // 遊戲時間每日資源補給追蹤。
+  private lastObservedGameMinute = 0;
+  private gameDay = 0;
+  private lastReplenishedGameDay = 0;
 
   // 生存狀態
   private hunger = 100;
@@ -284,6 +308,11 @@ export class IslandScene extends Phaser.Scene {
     // 使用現實時間作為 Lumi 的生存時間基準。
     this.survivalStartedAt = Date.now();
     this.lastNeedsUpdateAt = this.survivalStartedAt;
+
+    // 記錄初始遊戲時間，避免開局 06:00 被誤判成新一天。
+    this.lastObservedGameMinute = gameClock.getSnapshot().totalMinutes;
+    this.gameDay = 0;
+    this.lastReplenishedGameDay = 0;
 
     const map = this.make.tilemap({ key: "island-map" });
 
@@ -364,6 +393,9 @@ export class IslandScene extends Phaser.Scene {
         if (gameObject !== this.lumi) {
           return;
         }
+
+        // 即使這個碰撞位置以前記錄過，也要更新受阻方向。
+        this.recordBlockedDirection(tile);
 
         const collisionKey = `${tile.layer.name}:${tile.x}:${tile.y}:${tile.index}`;
 
@@ -458,6 +490,57 @@ export class IslandScene extends Phaser.Scene {
     console.log("[Lumi Experience]", experience);
 
     this.events.emit("lumi-experience", experience);
+  }
+
+  /**
+   * 判斷遊戲時間是否進入新的一天早上 06:00。
+   *
+   * GameClock 的 getSnapshot().totalMinutes 是一天內的分鐘數，
+   * 因此透過時間從午夜跨日（數值變小）來累加遊戲天數。
+   *
+   * 只有從 06:00 之前跨到 06:00 或之後，
+   * 且該遊戲日尚未補給時，才執行每日資源補給。
+   */
+  private updateDailyResourceReplenishment(): void {
+    const currentGameMinute = gameClock.getSnapshot().totalMinutes;
+    const previousGameMinute = this.lastObservedGameMinute;
+
+    // 遊戲時間從午夜跨日。
+    if (currentGameMinute < previousGameMinute) {
+      this.gameDay++;
+
+      console.log(`[GameClock] New game day: ${this.gameDay}`);
+    }
+
+    const enteredMorning =
+      previousGameMinute < DAILY_REPLENISHMENT_MINUTE &&
+      currentGameMinute >= DAILY_REPLENISHMENT_MINUTE;
+
+    this.lastObservedGameMinute = currentGameMinute;
+
+    if (!enteredMorning) {
+      return;
+    }
+
+    // 防止同一個遊戲日重複觸發。
+    if (this.lastReplenishedGameDay === this.gameDay) {
+      return;
+    }
+
+    this.lastReplenishedGameDay = this.gameDay;
+
+    console.log(
+      `[Resources] Daily replenishment triggered on game day ${this.gameDay}.`,
+    );
+
+    if (!this.resourceManager) {
+      console.warn(
+        "[Resources] Daily replenishment skipped: ResourceManager is not ready.",
+      );
+      return;
+    }
+
+    void this.resourceManager.replenishDailyResources();
   }
 
   /**
@@ -679,6 +762,168 @@ export class IslandScene extends Phaser.Scene {
   }
 
   /**
+   * 取得目前正在執行的移動方向。
+   */
+  private getActiveMovementDirection(): CardinalDirection | null {
+    if (!this.activeAction) {
+      return null;
+    }
+
+    switch (this.activeAction.action) {
+      case "move_up":
+        return "up";
+
+      case "move_down":
+        return "down";
+
+      case "move_left":
+        return "left";
+
+      case "move_right":
+        return "right";
+
+      case "stop":
+        return null;
+    }
+  }
+
+  /**
+   * 記錄 Lumi 實際碰撞而無法通行的方向。
+   *
+   * 只記錄正在執行的移動方向，不根據附近地形猜測。
+   */
+  private recordBlockedDirection(tile: Phaser.Tilemaps.Tile): void {
+    const direction = this.getActiveMovementDirection();
+
+    if (!direction) {
+      return;
+    }
+
+    const layerName = tile.layer.name;
+
+    let obstacleType: BlockedObstacleType = "obstacle";
+
+    if (layerName === "Ocean" || layerName === "Shore") {
+      obstacleType = "water";
+    } else if (
+      layerName.toLowerCase().includes("cliff") ||
+      layerName.toLowerCase().includes("rock")
+    ) {
+      obstacleType = "cliff";
+    }
+
+    // 同一方向只保留最近一次碰撞結果。
+    this.recentBlockedDirections = this.recentBlockedDirections.filter(
+      (item) => item.direction !== direction,
+    );
+
+    this.recentBlockedDirections.push({
+      direction,
+      obstacleType,
+      recordedAt: Date.now(),
+    });
+  }
+
+  /**
+   * 只保留最近 8 秒內發生的碰撞。
+   */
+  private getRecentBlockedDirections(): BlockedDirectionObservation[] {
+    const now = Date.now();
+
+    this.recentBlockedDirections = this.recentBlockedDirections.filter(
+      (item) => now - item.recordedAt <= 8_000,
+    );
+
+    return this.recentBlockedDirections.map(({ direction, obstacleType }) => ({
+      direction,
+      obstacleType,
+    }));
+  }
+
+  /**
+   * 將世界座標轉換成粗略區域。
+   *
+   * 只用於 Lumi 自己的探索記憶，
+   * 不會把座標交給 AI。
+   */
+  private getExplorationRegion(x: number, y: number): string {
+    if (y >= 640) {
+      if (x < 426) {
+        return "島的南半部偏西側";
+      }
+
+      if (x > 854) {
+        return "島的南半部偏東側";
+      }
+
+      return "島的南半部";
+    }
+
+    if (y <= 320) {
+      if (x < 426) {
+        return "島的北半部偏西側";
+      }
+
+      if (x > 854) {
+        return "島的北半部偏東側";
+      }
+
+      return "島的北半部";
+    }
+
+    if (x < 426) {
+      return "島的西側";
+    }
+
+    if (x > 854) {
+      return "島的東側";
+    }
+
+    return "島的中央地帶";
+  }
+
+  /**
+   * Lumi 在同一個區域停留至少 5 秒，
+   * 才將該區域記錄為一次停留。
+   *
+   * 最多保留最近五次。
+   */
+  private updateExplorationHistory(): void {
+    if (!this.lumi) {
+      return;
+    }
+
+    const now = Date.now();
+
+    const region = this.getExplorationRegion(this.lumi.x, this.lumi.y);
+
+    if (region !== this.currentExplorationRegion) {
+      this.currentExplorationRegion = region;
+      this.currentExplorationRegionSince = now;
+      this.currentExplorationRegionRecorded = false;
+      return;
+    }
+
+    if (this.currentExplorationRegionRecorded) {
+      return;
+    }
+
+    if (now - this.currentExplorationRegionSince < 5_000) {
+      return;
+    }
+
+    this.recentExplorationRegions.push(region);
+
+    if (this.recentExplorationRegions.length > 5) {
+      this.recentExplorationRegions.shift();
+    }
+
+    this.currentExplorationRegionRecorded = true;
+
+    console.log("[Lumi Exploration Memory]", this.recentExplorationRegions);
+  }
+
+  /**
    * 取得 Lumi 目前狀態快照。
    */
   getLumiSnapshot(): LumiSnapshot | null {
@@ -689,8 +934,17 @@ export class IslandScene extends Phaser.Scene {
     const body = this.lumi.body as Phaser.Physics.Arcade.Body;
     const gameTime = gameClock.getSnapshot();
 
+    this.updateExplorationHistory();
+
     const environment = {
-      ...perceiveEnvironment(this.mapLayers, this.lumi.x, this.lumi.y),
+      ...perceiveEnvironment(
+        this.mapLayers,
+        this.lumi.x,
+        this.lumi.y,
+        96,
+        this.getRecentBlockedDirections(),
+        this.recentExplorationRegions,
+      ),
       experiences: [...this.recentExperiences],
     };
 
@@ -727,6 +981,10 @@ export class IslandScene extends Phaser.Scene {
     recordUpdateDiagnostic();
 
     gameClock.advanceTo();
+
+    // 每當遊戲時間進入新的一天 06:00，執行一次資源補給。
+    this.updateDailyResourceReplenishment();
+
     this.updateLighting();
 
     // 使用現實時間計算生存狀態。
@@ -883,6 +1141,7 @@ export class IslandScene extends Phaser.Scene {
       this.events.emit("lumi-needs-updated", this.getNeedsSnapshot());
     }
 
+    // 飢餓或口渴任一歸零，立即死亡。
     if (this.hunger <= 0) {
       this.handleDeath("hunger");
     } else if (this.thirst <= 0) {
